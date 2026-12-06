@@ -1,0 +1,321 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum Role {
+  CUSTOMER
+  ADMIN
+}
+
+enum AccountType {
+  Personal
+  Business
+}
+
+enum ShippingMethod {
+  Air
+  Sea
+}
+
+enum AccountStatus {
+  ACTIVE
+  PENDING_VERIFICATION
+  SUSPENDED
+}
+
+model User {
+  id           String   @id @default(uuid())
+  email        String   @unique
+  passwordHash String
+  firstName    String
+  lastName     String
+  role         Role     @default(CUSTOMER)
+  isVerified   Boolean  @default(false)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  phone         String             @default("")
+  sessions      Session[]
+  verification  EmailVerification?
+  passwordReset PasswordReset?
+  customer      Customer?
+}
+
+model Customer {
+  id          String  @id @default(uuid())
+  userId      String  @unique
+  user        User    @relation(fields: [userId], references: [id])
+  mailboxId   String  @unique
+  demoAccount Boolean @default(false)
+
+  accountType AccountType
+  phone       String
+  dateOfBirth String?
+  trn         String?
+
+  businessName         String?
+  businessRegistration String?
+  primaryContactName   String?
+  primaryContactEmail  String?
+  primaryContactPhone  String?
+  businessEmail        String?
+  businessPhone        String?
+  billingContactName   String?
+  billingContactEmail  String?
+  website              String?
+
+  documents Json?
+
+  addressLine1 String
+  addressLine2 String?
+  parish       String
+  branch       String
+
+  shippingMethod ShippingMethod
+  referralSource String?
+  referralCode   String?
+
+  preAlerts      PreAlert[]
+  parcels        Parcel[]
+  invoices       Invoice[]
+  payments       Payment[]
+  notifications  Notification[]
+  profileChanges ProfileChange[]
+  staffNotes     StaffNote[]
+  activity       CustomerActivity[]
+  files          PrivateFile[]
+
+  acceptedTerms Boolean
+  status        AccountStatus @default(PENDING_VERIFICATION)
+  registeredAt  DateTime      @default(now())
+  updatedAt     DateTime      @updatedAt
+}
+
+model Session {
+  id        String   @id @default(uuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  expiresAt DateTime
+
+  @@index([userId])
+}
+
+model EmailVerification {
+  tokenHash String   @id
+  userId    String   @unique
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  expiresAt DateTime
+  issuedAt  DateTime @default(now())
+}
+
+model PasswordReset {
+  tokenHash String   @id
+  userId    String   @unique
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  expiresAt DateTime
+  issuedAt  DateTime @default(now())
+}
+
+model PreAlert {
+  id             String         @id
+  customerId     String
+  customer       Customer       @relation(fields: [customerId], references: [id])
+  trackingNumber String
+  trackingKey    String
+  method         ShippingMethod
+  status         String         @default("Pending Review")
+  details        Json
+  invoiceData    Bytes?
+  deliveryCode   String?
+  codeUpdatedAt  DateTime?
+  createdAt      DateTime       @default(now())
+  parcel         Parcel?
+
+  @@unique([customerId, trackingKey])
+  @@index([status, createdAt])
+}
+
+model Parcel {
+  id              String          @id
+  customerId      String
+  customer        Customer        @relation(fields: [customerId], references: [id])
+  preAlertId      String          @unique
+  preAlert        PreAlert        @relation(fields: [preAlertId], references: [id])
+  trackingId      String          @unique
+  method          ShippingMethod
+  status          String          @default("Received")
+  receipt         Json
+  receivedAt      DateTime        @default(now())
+  manifestId      String?
+  manifest        Manifest?       @relation(fields: [manifestId], references: [id])
+  invoiceId       String?
+  invoice         Invoice?        @relation(fields: [invoiceId], references: [id])
+  preference      String          @default("POSTPAID")
+  billingApproved Boolean         @default(false)
+  storageLocation String?
+  handover        Json?
+  files           PrivateFile[]
+  events          TrackingEvent[]
+  payments        Payment[]
+  notifications   Notification[]
+
+  @@index([customerId, receivedAt])
+  @@index([status, method])
+  @@index([manifestId])
+  @@index([invoiceId])
+}
+
+model TrackingEvent {
+  id        String   @id @default(uuid())
+  packageId String
+  parcel    Parcel   @relation(fields: [packageId], references: [id])
+  status    String
+  createdAt DateTime @default(now())
+
+  @@index([packageId, createdAt])
+}
+
+model Manifest {
+  id           String         @id
+  method       ShippingMethod
+  packages     Parcel[]
+  totalWeight  Float
+  origin       String
+  destination  String
+  status       String         @default("Draft")
+  createdAt    DateTime       @default(now())
+  dispatchedAt DateTime?
+  arrivedAt    DateTime?
+}
+
+model Invoice {
+  id           String    @id
+  customerId   String
+  customer     Customer  @relation(fields: [customerId], references: [id])
+  assigned     Parcel[]
+  payments     Payment[]
+  details      Json
+  exchangeRate Decimal   @db.Decimal(14, 6)
+  subtotal     Int
+  total        Int
+  status       String    @default("DRAFT")
+  demo         Boolean
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+  submittedAt  DateTime?
+  approvedAt   DateTime?
+  approvedBy   String?
+  postedAt     DateTime?
+
+  @@index([customerId, status])
+}
+
+model Payment {
+  id          String   @id
+  customerId  String
+  customer    Customer @relation(fields: [customerId], references: [id])
+  packageId   String
+  parcel      Parcel   @relation(fields: [packageId], references: [id])
+  invoiceId   String?
+  invoice     Invoice? @relation(fields: [invoiceId], references: [id])
+  amount      Int
+  currency    String
+  method      String
+  purpose     String
+  reference   String   @unique
+  simulated   Boolean
+  recordedBy  String?
+  createdAt   DateTime @default(now())
+  confirmedAt DateTime @default(now())
+
+  @@index([customerId, createdAt])
+  @@index([packageId, purpose])
+  @@index([invoiceId])
+}
+
+model PaymentPolicy {
+  id                          Int     @id
+  allowAdvancePayment         Boolean @default(false)
+  allowPartialPayment         Boolean @default(false)
+  requirePaymentBeforeRelease Boolean @default(true)
+}
+
+model Notification {
+  id               String          @id @default(uuid())
+  customerId       String
+  customer         Customer        @relation(fields: [customerId], references: [id])
+  packageId        String?
+  parcel           Parcel?         @relation(fields: [packageId], references: [id])
+  preAlertId       String?
+  title            String
+  message          String
+  product          String
+  shippingMethod   ShippingMethod?
+  weight           Float
+  estimatedCharges Float
+  createdAt        DateTime        @default(now())
+  read             Boolean         @default(false)
+  eventKey         String
+
+  @@unique([packageId, eventKey])
+  @@index([customerId, read, createdAt])
+}
+
+model StaffNote {
+  id         String   @id @default(uuid())
+  customerId String
+  customer   Customer @relation(fields: [customerId], references: [id])
+  authorId   String
+  text       String
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  @@index([customerId, createdAt])
+}
+
+model CustomerActivity {
+  id         String   @id @default(uuid())
+  customerId String
+  customer   Customer @relation(fields: [customerId], references: [id])
+  actorId    String?
+  action     String
+  details    Json?
+  createdAt  DateTime @default(now())
+
+  @@index([customerId, createdAt])
+}
+
+model PrivateFile {
+  id          String   @id @default(uuid())
+  customerId  String
+  customer    Customer @relation(fields: [customerId], references: [id])
+  packageId   String?
+  parcel      Parcel?  @relation(fields: [packageId], references: [id])
+  category    String
+  name        String
+  contentType String
+  size        Int
+  data        Bytes
+  createdAt   DateTime @default(now())
+
+  @@index([customerId, category])
+  @@index([packageId])
+}
+
+model ProfileChange {
+  id            String   @id @default(uuid())
+  customerId    String
+  customer      Customer @relation(fields: [customerId], references: [id])
+  field         String
+  previousValue String
+  newValue      String
+  changedAt     DateTime @default(now())
+  changedBy     String
+
+  @@index([customerId, changedAt])
+}

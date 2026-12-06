@@ -1,0 +1,10 @@
+.env*
+!.env.example
+!.env.demo.example
+node_modules
+reference
+test
+.git
+.agents
+.codex
+.aws
