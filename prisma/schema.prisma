@@ -42,6 +42,7 @@ model User {
   phone         String             @default("")
   sessions      Session[]
   verification  EmailVerification?
+  emailOtp      EmailOtp?
   passwordReset PasswordReset?
   customer      Customer?
 }
@@ -111,6 +112,17 @@ model EmailVerification {
   user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
   expiresAt DateTime
   issuedAt  DateTime @default(now())
+}
+
+model EmailOtp {
+  userId       String   @id
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  codeHash     String
+  expiresAt    DateTime
+  issuedAt     DateTime
+  attempts     Int      @default(0)
+  windowStart  DateTime
+  sendCount    Int
 }
 
 model PasswordReset {

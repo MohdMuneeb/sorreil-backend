@@ -3,7 +3,6 @@ const assert = require('node:assert/strict');
 const { randomBytes } = require('node:crypto');
 const { spawn, spawnSync } = require('node:child_process');
 const { once } = require('node:events');
-const { createServer } = require('node:http');
 const { createInterface } = require('node:readline');
 require('dotenv').config({ quiet: true });
 
@@ -15,6 +14,7 @@ test('customer-to-admin workflows against isolated PostgreSQL', async t => {
   process.env.NODE_ENV = 'test';
   process.env.JWT_SECRET = randomBytes(32).toString('hex');
   process.env.ENABLE_DEMO_VERIFICATION = 'true';
+  process.env.ENABLE_LOCAL_DEMO_OTP = 'false';
   process.env.ENABLE_DEMO_RELEASE = 'true';
   process.env.DEMO_ACCOUNT_EMAILS = 'jane@example.test,business@example.test';
   process.env.RESET_PASSWORD_PAGE_URL = 'https://customer.example/forgot-password';
@@ -22,20 +22,26 @@ test('customer-to-admin workflows against isolated PostgreSQL', async t => {
   Object.assign(process.env, { AIR_RATE_USD: '6', AIR_HANDLING_USD: '5', SEA_RATE_USD: '3.6', SEA_HANDLING_USD: '4',
     WAREHOUSE_ADDRESS_LINE1: '100 Test Blvd', WAREHOUSE_CITY: 'Miami', WAREHOUSE_POSTAL_CODE: '33010' });
 
-  const mail = new Map();
-  const webhook = createServer(async (req, res) => {
-    assert.equal(req.headers.authorization, 'Bearer integration-secret');
-    const chunks = [];
-    for await (const chunk of req) chunks.push(chunk);
-    const delivery = JSON.parse(Buffer.concat(chunks));
-    mail.set(delivery.to, delivery);
-    res.writeHead(204).end();
-  }).listen(0, '127.0.0.1');
-  await once(webhook, 'listening');
-  t.after(() => new Promise(resolve => webhook.close(resolve)));
-  process.env.EMAIL_WEBHOOK_URL = 'http://127.0.0.1:' + webhook.address().port;
-  process.env.EMAIL_WEBHOOK_SECRET = 'integration-secret';
+  process.env.EMAIL_WEBHOOK_URL = '';
   process.env.VERIFICATION_PAGE_URL = 'https://customer.example/verify';
+  process.env.AWS_REGION = 'us-east-1';
+  process.env.SES_FROM_EMAIL = 'accounts@example.test';
+  process.env.EMAIL_OTP_SECRET = randomBytes(32).toString('hex');
+
+  const { SESv2Client, SendEmailCommand } = require('@aws-sdk/client-sesv2');
+  const mail = new Map();
+  let failDelivery = false;
+  t.mock.method(SESv2Client.prototype, 'send', async command => {
+    assert.ok(command instanceof SendEmailCommand);
+    const { FromEmailAddress, Destination, Content } = command.input;
+    assert.equal(FromEmailAddress, process.env.SES_FROM_EMAIL);
+    assert.equal(Destination.ToAddresses.length, 1);
+    if (failDelivery) throw new Error('Simulated SES failure');
+    const code = /\b([0-9]{6})\b/.exec(Content.Simple.Body.Text.Data)?.[1];
+    assert.ok(code);
+    mail.set(Destination.ToAddresses[0], code);
+    return { MessageId: 'test-message' };
+  });
 
   const prisma = require('../src/database');
   t.after(async () => {
@@ -56,13 +62,15 @@ test('customer-to-admin workflows against isolated PostgreSQL', async t => {
   assert.equal(seeded.status, 0, seeded.stderr);
 
   const { createApp } = require('../src/app');
-  const server = createApp().listen(0, '127.0.0.1');
+  const server = createApp().set('trust proxy', 'loopback').listen(0, '127.0.0.1');
   await once(server, 'listening');
   t.after(() => new Promise(resolve => server.close(resolve)));
   let root = 'http://127.0.0.1:' + server.address().port + '/api';
+  let clientIp = '192.0.2.1';
 
   async function api(method, path, status, body, token, origin) {
     const response = await fetch(root + path, { method, headers: {
+      'X-Forwarded-For': clientIp,
       ...(body !== undefined && { 'Content-Type': 'application/json' }),
       ...(token && { Authorization: 'Bearer ' + token }), ...(origin && { Origin: origin }),
     }, body: body === undefined ? undefined : JSON.stringify(body) });
@@ -116,7 +124,11 @@ test('customer-to-admin workflows against isolated PostgreSQL', async t => {
     assert.equal((await api('GET', '/admin/customers', 200, undefined, admin)).length, 2);
     liveAccount = await api('POST', '/auth/register', 201, { ...registration, email: 'provider@example.test' });
     await api('POST', '/admin/demo/account-link', 404, { email: liveAccount.email, kind: 'verification' }, admin);
-    await api('POST', '/auth/verify-email', 200, { token: fromLink(mail.get(liveAccount.email).verificationUrl) });
+    assert.equal(liveAccount.verificationEmailSent, true);
+    assert.equal(liveAccount.code, undefined);
+    assert.equal((await api('POST', '/auth/verify-email', 200, {
+      email: liveAccount.email, code: mail.get(liveAccount.email),
+    })).status, 'Active');
     await api('POST', '/auth/forgot-password', 202, { email: registration.email });
     const reset = await api('POST', '/admin/demo/account-link', 200, { email: registration.email, kind: 'reset' }, admin);
     const recovery = { token: fromLink(reset.url), password, confirmPassword: password };
@@ -263,10 +275,56 @@ test('customer-to-admin workflows against isolated PostgreSQL', async t => {
     await api('GET', '/auth/session', 401, undefined, other);
   });
 
+  await t.test('SES OTP expiry, attempt limit, resend, business approval and delivery recovery', async () => {
+    clientIp = '192.0.2.2';
+    const email = 'real-business@example.test';
+    failDelivery = true;
+    const business = await api('POST', '/auth/register', 201, { ...registration, email,
+      accountType: 'Business', businessName: 'SES Logistics', businessRegistration: 'SES-1' });
+    failDelivery = false;
+    assert.equal(business.verificationEmailSent, false);
+    assert.equal(mail.has(email), false);
+    await api('PATCH', '/admin/customers/' + business.id + '/status', 409, { status: 'Active' }, admin);
+    await api('POST', '/auth/resend-verification', 429, { email });
+    const user = await prisma.user.findUniqueOrThrow({ where: { email } });
+    const where = { userId: user.id };
+    const age = () => prisma.emailOtp.update({ where, data: { issuedAt: new Date(Date.now() - 61_000) } });
+    const resend = () => api('POST', '/auth/resend-verification', 202, { email });
+    const verify = (status, code) => api('POST', '/auth/verify-email', status, { email, code });
+    await age();
+    await resend();
+    const initialCode = mail.get(email);
+    const challenge = await prisma.emailOtp.findUniqueOrThrow({ where });
+    assert.match(challenge.codeHash, /^[a-f0-9]{64}$/);
+    assert.equal(challenge.expiresAt - challenge.issuedAt, 300_000);
+
+    const wrongCode = initialCode === '000000' ? '000001' : '000000';
+    for (let attempt = 0; attempt < 5; attempt++) await verify(400, wrongCode);
+    await verify(400, initialCode);
+    assert.equal((await prisma.emailOtp.findUniqueOrThrow({ where })).attempts, 5);
+
+    await age();
+    await resend();
+    const expiredCode = mail.get(email);
+    assert.notEqual(expiredCode, initialCode);
+    await verify(400, initialCode);
+    await prisma.emailOtp.update({ where, data: { expiresAt: new Date(0) } });
+    await verify(400, expiredCode);
+    await age();
+    await resend();
+    await age();
+    await resend();
+    await age();
+    await api('POST', '/auth/resend-verification', 429, { email });
+    assert.equal((await verify(200, mail.get(email))).status, 'Pending Verification');
+    await verify(400, mail.get(email));
+    assert.equal(await prisma.emailOtp.findUnique({ where }), null);
+    await api('PATCH', '/admin/customers/' + business.id + '/status', 200, { status: 'Active' }, admin);
+  });
+
   await t.test('production leaves non-demo invoices unpaid and enforces the release policy', async () => {
     const child = spawn(process.execPath, ['scripts/start-production.js'], { env: {
       ...process.env, PORT: '0', HOST: '127.0.0.1', CORS_ORIGINS: 'https://customer.example',
-      EMAIL_WEBHOOK_URL: 'https://mail.example/send',
       ENABLE_DEMO_VERIFICATION: 'false',
     }, stdio: ['ignore', 'pipe', 'inherit'] });
     const exited = once(child, 'exit');
@@ -281,6 +339,7 @@ test('customer-to-admin workflows against isolated PostgreSQL', async t => {
       root = 'http://127.0.0.1:' + port + '/api';
       await api('GET', '/ready', 200);
       await api('POST', '/demo/verify-email', 404, { customerId: account.id, code: '123456' });
+      await api('POST', '/auth/verify-local-otp', 404, { token: 'a'.repeat(64), code: '123456' });
       customer = (await api('POST', '/auth/login', 200, { email: liveAccount.email, password })).token;
       await api('POST', '/demo/payments/invoice', 404, { invoiceId: invoice.id, amount: 1, reference: 'NO-DEMO' }, customer);
       const newAlert = await api('POST', '/customer/pre-alerts', 201, { retailer: 'Store', carrier: 'Carrier',

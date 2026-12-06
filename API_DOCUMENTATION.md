@@ -6,12 +6,14 @@ Dates are ISO 8601 unless a field is documented as a calendar day. Payment amoun
 
 ## Accounts and profiles
 
+Email codes expire after five minutes and allow five verification attempts. Resending replaces the previous code. The API applies a 60-second cooldown, a limit of five sends per account per hour-long window, and an IP-based authentication throttle. Resend returns 429 when limited and 503 if email delivery fails. Signup returns 201 with `verificationEmailSent: false` if SES delivery fails after the account is created.
+
 | Method and path | Access | Request | Response |
 | --- | --- | --- | --- |
 | GET /health | Public | — | `{ success: true, message }` |
 | GET /ready | Public | — | `{ success, database: "ready" or "unavailable" }`, 503 when unavailable |
-| POST /auth/register | Public | Registration below | 201 RegisteredCustomer |
-| POST /auth/verify-email | Public | `{ token }` from email link fragment | RegisteredCustomer |
+| POST /auth/register | Public | Registration below | 201 RegisteredCustomer with `verificationEmailSent` for normal customer signups |
+| POST /auth/verify-email | Public | `{ email, code }` with a six-digit string, or `{ token }` from an existing verification link | RegisteredCustomer |
 | POST /auth/resend-verification | Public | `{ email }` | 202 `{ message }` |
 | POST /auth/forgot-password | Public | `{ email }` | 202 generic `{ message }` |
 | POST /auth/reset-password | Public | `{ token, password, confirmPassword }` | 204 and all previous sessions revoked |

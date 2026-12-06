@@ -20,6 +20,7 @@
     "license":  "ISC",
     "type":  "commonjs",
     "dependencies":  {
+                         "@aws-sdk/client-sesv2":  "^3.1185.0",
                          "@prisma/client":  "^6.19.3",
                          "bcryptjs":  "^3.0.3",
                          "cors":  "^2.8.6",

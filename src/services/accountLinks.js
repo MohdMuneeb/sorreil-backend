@@ -8,7 +8,7 @@ const hash = token => createHash('sha256').update(token).digest('hex');
 const isDemoEmail = email => config.localOtp || (config.demoVerification && config.demoEmails.has(email));
 const isDemoAccount = user => user.role === 'CUSTOMER' && user.customer?.demoAccount && isDemoEmail(user.email);
 const kinds = {
-  verification: { table: 'emailVerification', page: () => config.verificationPage, template: 'verify-email' },
+  verification: { table: 'emailVerification', page: () => config.verificationPage },
   reset: { table: 'passwordReset', page: () => config.resetPage, template: 'reset-password' },
 };
 
@@ -19,7 +19,7 @@ function eligible(user, kind) {
 
 async function issue(email, kind, operator = false) {
   const { table, page, template } = kinds[kind];
-  if (!operator && (!config.emailWebhook || !page())) return;
+  if (!operator && (kind !== 'reset' || !config.emailWebhook || !page())) return;
   const token = randomBytes(32).toString('hex');
   const expiresAt = new Date(Date.now() + 30 * 60_000);
   const issued = await atomic(async tx => {

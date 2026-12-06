@@ -6,6 +6,7 @@ const { claims } = require('../middleware/auth');
 const { requireThat } = require('../middleware/http');
 const { prisma, id, day, name, statusNames, atomic, found } = require('./common');
 const links = require('./accountLinks');
+const otp = require('./emailOtp');
 const records = require('./customerRecords');
 const includeUser = { user: true };
 const localCredentials = new Set(["admin@example.test", "customer@example.test"]);
@@ -27,10 +28,10 @@ async function register(input) {
   requireThat(!localCredentials.has(email), 400, 'This address is reserved.');
   const demoAccount = links.isDemoEmail(email);
   const demoChallenge = config.localOtp ? randomBytes(32).toString('hex') : undefined;
-  requireThat(config.emailWebhook || demoAccount, 503, 'Email delivery is unavailable for this address. Ask the demo operator for an authorized demo address.');
+  requireThat(config.sesFrom || demoAccount, 503, 'Email verification is temporarily unavailable.');
   const passwordHash = await bcrypt.hash(password, 12);
   const files = documents.map(document => records.fileData(document.type, document.file));
-  const customer = await atomic(async tx => {
+  const { customer, code } = await atomic(async tx => {
     const customer = await tx.customer.create({ data: {
       ...details, demoAccount, id: id('CUS'), mailboxId: 'SRL-' + randomBytes(8).toString('hex').toUpperCase(),
       documents: documents.map((document, index) => ({ type: document.type, fileName: files[index].name })),
@@ -40,34 +41,55 @@ async function register(input) {
     if (demoChallenge) await links.createLocalChallenge(tx, customer.userId, demoChallenge);
     await records.activity(tx, customer.id, customer.userId, 'Account registered');
     await records.notification(tx, customer.id, 'REGISTERED', 'Welcome to Sorreil', 'Your account registration was received.');
-    return customer;
+    return { customer, code: demoAccount ? undefined : await otp.issue(tx, customer.user) };
   });
-  if (!demoAccount) await links.issue(email, 'verification');
-  return { ...registered(customer), ...(demoChallenge && { demoChallenge }) };
+  const verificationEmailSent = code ? await otp.send(email, code) : undefined;
+  return { ...registered(customer), verificationEmailSent, ...(demoChallenge && { demoChallenge }) };
+}
+
+async function activateVerifiedCustomer(tx, user, localOtp) {
+  const where = { userId: user.id };
+  await tx.user.update({ where: { id: user.id }, data: { isVerified: true } });
+  const customer = user.customer;
+  if ((localOtp || customer.accountType === 'Personal') && customer.status === 'PENDING_VERIFICATION') {
+    await tx.customer.update({ where, data: { status: 'ACTIVE' } });
+    customer.status = 'ACTIVE';
+  }
+  await tx.emailVerification.deleteMany({ where });
+  await tx.emailOtp.deleteMany({ where });
+  return registered({ ...customer, user: { ...user, isVerified: true } });
 }
 
 async function verify(input, localOtp = false) {
-  return atomic(async tx => {
-    const verification = await links.validLink(tx, 'verification', input.token, localOtp);
-    requireThat(links.eligible(verification?.user, 'verification'), 400, 'Invalid or expired verification token.');
-    const where = { userId: verification.userId };
-    const customer = found(await tx.customer.findUnique({ where, include: includeUser }));
-    if (!customer.user.isVerified) {
-      await tx.user.update({ where: { id: customer.userId }, data: { isVerified: true } });
-      customer.user.isVerified = true;
-      if ((localOtp || customer.accountType === 'Personal') && customer.status === 'PENDING_VERIFICATION') {
-        await tx.customer.update({ where, data: { status: 'ACTIVE' } });
-        customer.status = 'ACTIVE';
-      }
+  const customer = await atomic(async tx => {
+    if (input.token) {
+      const verification = await links.validLink(tx, 'verification', input.token, localOtp);
+      requireThat(links.eligible(verification?.user, 'verification'), 400, 'Invalid or expired verification token.');
+      return activateVerifiedCustomer(tx, verification.user, localOtp);
     }
-    await tx.emailVerification.deleteMany({ where: { userId: customer.userId } });
-    return registered(customer);
+
+    requireThat(config.sesFrom, 503, 'Email verification is temporarily unavailable.');
+    const user = await tx.user.findUnique({ where: { email: input.email }, include: { customer: true } });
+    if (!links.eligible(user, 'verification') || !await otp.check(tx, user, input.code)) return null;
+    return activateVerifiedCustomer(tx, user, false);
   });
+  requireThat(customer, 400, 'The code is incorrect, expired, or has no attempts remaining. Request a new code if needed.');
+  return customer;
 }
 
 async function resend({ email }) {
-  if (!links.isDemoEmail(email)) await links.issue(email, 'verification');
-  return { message: 'If the account is eligible, a verification link can be delivered.' };
+  if (!links.isDemoEmail(email)) {
+    requireThat(config.sesFrom, 503, 'Email verification is temporarily unavailable.');
+    const code = await atomic(async tx => {
+      const user = await tx.user.findUnique({ where: { email }, include: { customer: true } });
+      if (!links.eligible(user, 'verification')) return;
+      const nextCode = await otp.issue(tx, user);
+      await tx.emailVerification.deleteMany({ where: { userId: user.id } });
+      return nextCode;
+    });
+    if (code) requireThat(await otp.send(email, code), 503, 'Email could not be sent. Wait 60 seconds and try again.');
+  }
+  return { message: 'If the account is eligible, a verification code has been sent.' };
 }
 
 async function login(input) {

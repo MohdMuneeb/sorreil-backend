@@ -13,11 +13,68 @@ Use Node.js 22 or newer with PostgreSQL and an existing or empty development dat
 
 Place the EC2 instance and private PostgreSQL instance in a VPC. Allow PostgreSQL port 5432 from the API instance security group only. Terminate HTTPS at a reverse proxy on EC2 and bind the API port to loopback. Expose HTTPS and, if required for certificate issuance or redirection, HTTP. Use Systems Manager Session Manager or a scoped administrative connection. Keep the database password and other secrets in a managed secret store and provision a readable environment file for the deployment operator with permissions restricted to the service account or root. Configure database TLS and take a backup before applying changes to a live database. For a load-balanced deployment, configure target security groups and a readiness check at `/api/ready`. [AWS security group guidance](https://docs.aws.amazon.com/prescriptive-guidance/latest/aws-startup-security-baseline/wkld-11.html) · [AWS health checks](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/target-group-health-checks.html)
 
-Set the runtime configuration from `.env.example`, including `JWT_SECRET`, `DATABASE_URL`, the exact HTTPS frontend origins in `CORS_ORIGINS`, public HTTPS `VERIFICATION_PAGE_URL`, HTTPS `EMAIL_WEBHOOK_URL`, `EMAIL_WEBHOOK_SECRET`, the warehouse address, and the four approved USD freight and handling settings. Payment amounts are tracked in minor units. Keep development and production databases separate.
+Set the runtime configuration from `.env.example`, including `JWT_SECRET`, `DATABASE_URL`, the exact HTTPS frontend origins in `CORS_ORIGINS`, the warehouse address, and the four approved USD freight and handling settings. Keep development and production databases separate. Existing password reset delivery uses `EMAIL_WEBHOOK_URL`, `EMAIL_WEBHOOK_SECRET`, and `RESET_PASSWORD_PAGE_URL`. `VERIFICATION_PAGE_URL` is used for allowlisted demo links.
 
-### Verification email integration
+### Set up Amazon SES for customer verification
 
-Configure an HTTPS endpoint under your control or a provider adapter. The backend POSTs `{ "to": "...", "template": "verify-email", "verificationUrl": "...", "expiresAt": "..." }` with `Authorization: Bearer <EMAIL_WEBHOOK_SECRET>`. The endpoint must authenticate that request and use your verified sender to deliver the customer's link. Return a 2xx response when the mail request is accepted. Delivery attempts time out after five seconds and failures are logged without email addresses or tokens. Resends issue a fresh token after a one-minute cooldown. Test delivery end to end with your domain before launching.
+Perform these steps only after release approval.
+
+1. In the Amazon SES console, select the Region you will use for sending. Under **Configuration → Identities → Create identity**, select **Domain**, enter your sending domain, and create the identity with Easy DKIM. Publish the SES-provided DKIM CNAME records at your DNS provider. Wait for the identity to show **Verified** and DKIM to show **Successful**. [AWS SES sending setup](https://docs.aws.amazon.com/ses/latest/dg/getting-started-sending.html)
+2. In the same Region, open **Account dashboard → Get set up → Request production access**. Select **Transactional**, supply the real website URL and a monitored contact email, and submit the request. Verify approval before testing with an unverified customer recipient. While in the sandbox, use a verified test recipient or the SES mailbox simulator. [AWS SES sandbox and production access](https://docs.aws.amazon.com/ses/latest/dg/request-production-access.html)
+3. Attach a policy like the one below to the IAM role in the API EC2 instance profile. Replace the Region, account ID, domain and From address. The AWS SDK resolves the instance role through its default credential chain. For authorized local inbox testing, use temporary AWS credentials or an approved AWS profile. [SES IAM policy examples](https://docs.aws.amazon.com/ses/latest/dg/control-user-access.html) · [AWS SDK credential providers](https://docs.aws.amazon.com/sdk-for-javascript/v3/developer-guide/setting-credentials-node.html)
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Effect": "Allow",
+    "Action": "ses:SendEmail",
+    "Resource": "arn:aws:ses:us-east-1:123456789012:identity/example.com",
+    "Condition": { "StringEquals": { "ses:FromAddress": "accounts@example.com" } }
+  }]
+}
+```
+
+4. Add these values to the backend runtime environment, using your verified sender and Region. Generate the OTP secret with `node -p "require('node:crypto').randomBytes(32).toString('hex')"` and store the result in the backend secret store. Use the same value across API instances. Replacing it invalidates codes already issued. The frontend only needs the API URL.
+
+```dotenv
+AWS_REGION=us-east-1
+SES_FROM_EMAIL=accounts@example.com
+EMAIL_OTP_SECRET=<64 hex characters>
+ENABLE_LOCAL_DEMO_OTP=false
+ENABLE_DEMO_VERIFICATION=false
+```
+
+5. Use the SES console's **Send test email** on the verified identity to exercise the successful-delivery simulator. After the backend and web releases, sign up with an actual inbox you control, verify with the received code, then sign in. Repeat with a business account and confirm that it still requires staff approval.
+
+### Release order for the existing PM2 API and Vercel web app
+
+Stage both releases before switching traffic. Take a PostgreSQL backup using the [existing PM2 release procedure](DEMO_RUNBOOK.md#aws-ec2-release-preparation). On EC2, point the existing PM2 ecosystem configuration at the staged release and provision its runtime environment. Set `SORREIL_PM2_CONFIG` to that configuration's absolute path, `SORREIL_PM2_APP` to the existing process name, and `SORREIL_MIGRATION_DATABASE_URL` to the migration connection string in your private shell environment.
+
+```bash
+npm ci
+DATABASE_URL="$SORREIL_MIGRATION_DATABASE_URL" npm run db:generate
+DATABASE_URL="$SORREIL_MIGRATION_DATABASE_URL" npm run db:deploy
+DATABASE_URL="$SORREIL_MIGRATION_DATABASE_URL" npx prisma migrate status
+```
+
+If the runtime database role is separate and lacks automatic grants on new tables, grant it `SELECT, INSERT, UPDATE, DELETE` on `"EmailOtp"` in the application schema before reloading PM2. Run the following with the API's runtime environment.
+
+```bash
+pm2 startOrReload "$SORREIL_PM2_CONFIG" --only "$SORREIL_PM2_APP" --update-env
+curl -fsS "$SORREIL_API_URL/health"
+curl -fsS "$SORREIL_API_URL/ready"
+```
+
+Set `SORREIL_API_URL` to the public API base ending in `/api`. In the existing Vercel project set the Root Directory to `apps/web` and the Production variable `NEXT_PUBLIC_API_URL` to that same HTTPS base. From the frontend monorepo root, using an approved release checkout and Vercel CLI 20.1 or newer, run the following and select the existing project. [Vercel monorepo setup](https://vercel.com/docs/monorepos) · [Vercel CLI deployment](https://vercel.com/docs/cli/deploy)
+
+```powershell
+Set-Location D:\surreil-logistics-platform
+vercel link --repo
+vercel deploy --prod
+```
+
+The migration adds only `EmailOtp`. Previously issued verification links continue to work until used, expired, or replaced by an OTP resend. Roll back the application using the previous release and its environment if necessary. Keep the additive table in place.
 
 ### Build and deploy with Docker
 

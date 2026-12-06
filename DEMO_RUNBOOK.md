@@ -37,4 +37,4 @@ The configured live API is `https://16.178.142.173/api`. AWS deployment, live mi
 
 The API stores validated PDF, PNG and JPEG uploads as private PostgreSQL bytes with generated IDs, original safe display names, file size and ownership. Registration allows four files, each up to 3 MiB. Inspection photos and signed handovers are limited to PNG/JPEG. Existing pre-alert Base64 uploads remain supported. Download uses an authenticated API response. Registration document requirements remain optional unless the organization establishes a rule for a specific account or document type.
 
-No new AWS resources, email service subscriptions, Git pushes or Vercel deployments are required. A provider-backed account can use the same verification/recovery workflow when the email webhook is configured.
+For normal customer verification through Amazon SES, see the [SES configuration and release instructions](DEPLOYMENT.md#set-up-amazon-ses-for-customer-verification). Password recovery can continue using the existing email webhook.

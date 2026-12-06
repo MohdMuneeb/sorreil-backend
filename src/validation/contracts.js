@@ -47,7 +47,10 @@ module.exports = {
   login: z.object({ email, password: z.string().min(1).max(72).refine(value => Buffer.byteLength(value) <= 72),
     role: z.enum(['customer', 'admin']).default('customer') }),
   localOtp: z.object({ token: z.string().regex(/^[a-f0-9]{64}$/), code: z.literal('123456') }),
-  verify: z.object({ token: z.string().regex(/^[a-f0-9]{64}$/) }),
+  verify: z.union([
+    z.strictObject({ email, code: z.string().regex(/^\d{6}$/) }),
+    z.strictObject({ token: z.string().regex(/^[a-f0-9]{64}$/) }),
+  ]),
   resend: z.object({ email }),
   reset: z.object({ token: z.string().regex(/^[a-f0-9]{64}$/), password, confirmPassword: z.string().max(72) })
     .refine(input => input.password === input.confirmPassword, 'Passwords must match.'),
